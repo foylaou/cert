@@ -47,16 +47,67 @@ jobs:
         run: cargo test --release -- --skip keychain
 
       - name: Build
+        if: matrix.name != 'mac'
         run: cargo build --release
 
-      - name: Package
+      # ── macOS：簽署與公證（Secrets 沒設定時自動略過，產出未簽署版本）──
+      - name: Add macOS universal target
+        if: matrix.name == 'mac'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Import Developer ID certificate
+        if: matrix.name == 'mac'
+        shell: bash
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "::warning::未設定 MACOS_CERT_P12 / MACOS_CERT_PASSWORD，Mac 版將不簽署"
+            echo "SKIP_SIGN=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/build.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$KC"
+          echo "KEYCHAIN_PATH=$KC" >> "$GITHUB_ENV"
+
+      - name: Package macOS (.app + .dmg, sign, notarize)
+        if: matrix.name == 'mac'
+        shell: bash
+        env:
+          UNIVERSAL: "1"
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          # 沒有公證帳號就只簽署
+          if [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$APPLE_APP_PASSWORD" ]; then
+            echo "::warning::未設定 APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD，將略過公證"
+            export SKIP_NOTARIZE=1
+          fi
+          ./integration/package_mac.sh
+          cp -r integration dist/
+
+      - name: Remove temporary keychain
+        if: always() && matrix.name == 'mac' && env.KEYCHAIN_PATH != ''
+        run: security delete-keychain "$KEYCHAIN_PATH" || true
+
+      - name: Package Windows
+        if: matrix.name == 'windows'
         shell: bash
         run: |
           mkdir dist
           cp "target/release/${{ matrix.bin }}" dist/
           cp -r integration dist/
-          # 確保憑證檔不會被打包
-          rm -f dist/credentials.keys
 
       - uses: actions/upload-artifact@v4
         with:

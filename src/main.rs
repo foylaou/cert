@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod creds;
 mod crypto;
+mod shell_integration;
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,8 @@ enum Msg {
 }
 
 struct App {
+    shell_state: shell_integration::State,
+    shell_msg: (bool, String),
     tab: Tab,
     settings: Settings,
     has_default_pw: bool,
@@ -223,6 +226,8 @@ impl App {
     fn blank() -> Self {
         let settings = load_settings();
         Self {
+            shell_state: shell_integration::state(),
+            shell_msg: (false, String::new()),
             tab: Tab::Main,
             has_default_pw: get_default_pw().is_some(),
             settings,
@@ -476,6 +481,47 @@ impl App {
         ui.weak("預設全部關閉。勾選後仍會先詢問，除非再勾「不再詢問」。");
         if changed {
             save_settings(&self.settings);
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.strong("右鍵選單整合");
+        use shell_integration::State;
+        ui.label(match self.shell_state {
+            State::Installed => "狀態：已安裝",
+            State::NotInstalled => "狀態：未安裝",
+            State::Stale => "狀態：已安裝，但指向其他位置（程式被移動過），請重新安裝",
+            State::Unsupported => "此系統不支援",
+        });
+        if self.shell_state != State::Unsupported {
+            ui.horizontal(|ui| {
+                let label = if self.shell_state == State::NotInstalled { "一鍵安裝右鍵選單" } else { "重新安裝" };
+                if ui.button(label).clicked() {
+                    self.shell_msg = match shell_integration::install() {
+                        Ok(m) => (false, m),
+                        Err(e) => (true, format!("安裝失敗: {e}")),
+                    };
+                    self.shell_state = shell_integration::state();
+                }
+                if ui
+                    .add_enabled(self.shell_state != State::NotInstalled, egui::Button::new("移除"))
+                    .clicked()
+                {
+                    self.shell_msg = match shell_integration::uninstall() {
+                        Ok(m) => (false, m),
+                        Err(e) => (true, format!("移除失敗: {e}")),
+                    };
+                    self.shell_state = shell_integration::state();
+                }
+                if cfg!(target_os = "macos") && ui.button("開啟系統延伸功能設定").clicked() {
+                    shell_integration::open_system_settings();
+                }
+            });
+            if !self.shell_msg.1.is_empty() {
+                let c = if self.shell_msg.0 { egui::Color32::LIGHT_RED } else { egui::Color32::LIGHT_GREEN };
+                ui.colored_label(c, &self.shell_msg.1);
+            }
+            ui.weak("選單會指向目前這個程式的位置；搬移程式後請重新安裝。");
         }
 
         ui.add_space(12.0);
