@@ -59,6 +59,18 @@ struct Settings {
     update_url: String,
     #[serde(default)]
     use_default_pw: bool,
+    /// 加密成功後刪除原始檔
+    #[serde(default)]
+    delete_original: bool,
+    /// 刪除原始檔前不再詢問
+    #[serde(default)]
+    delete_no_ask: bool,
+    /// 解密時覆蓋已存在的輸出檔
+    #[serde(default)]
+    overwrite_output: bool,
+    /// 覆蓋前不再詢問
+    #[serde(default)]
+    overwrite_no_ask: bool,
 }
 
 fn default_url() -> String {
@@ -67,7 +79,14 @@ fn default_url() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { update_url: default_url(), use_default_pw: false }
+        Self {
+            update_url: default_url(),
+            use_default_pw: false,
+            delete_original: false,
+            delete_no_ask: false,
+            overwrite_output: false,
+            overwrite_no_ask: false,
+        }
     }
 }
 
@@ -120,7 +139,7 @@ fn check_update(url: &str) -> Result<String, String> {
 }
 
 enum Msg {
-    One(PathBuf, Result<PathBuf, String>),
+    One(PathBuf, Result<(PathBuf, String), String>),
     Finished,
 }
 
@@ -248,8 +267,61 @@ impl App {
         }
     }
 
+    fn ask(title: &str, text: String) -> rfd::MessageDialogResult {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(text)
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
+    }
+
     fn start(&mut self) {
         let files = self.files.clone();
+        let mut delete_src = false;
+        let mut overwrite = false;
+
+        if self.mode == Mode::Encrypt && self.settings.delete_original {
+            if self.settings.delete_no_ask {
+                delete_src = true;
+            } else {
+                match Self::ask(
+                    "刪除原始檔案？",
+                    format!(
+                        "加密成功後將永久刪除 {} 個原始檔案（不會進資源回收筒）。\n\n是：加密並刪除原檔\n否：只加密，保留原檔\n取消：中止",
+                        files.len()
+                    ),
+                ) {
+                    rfd::MessageDialogResult::Yes => delete_src = true,
+                    rfd::MessageDialogResult::No => {}
+                    _ => return,
+                }
+            }
+        }
+        if self.mode == Mode::Decrypt && self.settings.overwrite_output {
+            if self.settings.overwrite_no_ask {
+                overwrite = true;
+            } else {
+                let n = files
+                    .iter()
+                    .filter(|f| output_path(Mode::Decrypt, f, &self.out_dir).exists())
+                    .count();
+                if n == 0 {
+                    overwrite = true;
+                } else {
+                    match Self::ask(
+                        "覆蓋已存在的檔案？",
+                        format!(
+                            "有 {n} 個輸出檔已存在。\n\n是：覆蓋\n否：略過已存在的檔案\n取消：中止"
+                        ),
+                    ) {
+                        rfd::MessageDialogResult::Yes => overwrite = true,
+                        rfd::MessageDialogResult::No => {}
+                        _ => return,
+                    }
+                }
+            }
+        }
         self.total = files
             .iter()
             .map(|f| std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(0))
@@ -274,26 +346,59 @@ impl App {
         let (mode, out_dir, progress) = (self.mode, self.out_dir.clone(), self.progress.clone());
         std::thread::spawn(move || {
             for item in files {
-                let src = item.path.clone();
-                let dst = output_path(mode, &item, &out_dir);
-                let r = if dst == src {
-                    Err("輸出檔不能與來源檔相同".to_string())
-                } else if dst.exists() {
-                    Err("輸出檔已存在，已略過".to_string())
-                } else if let Some(Err(e)) = dst.parent().map(std::fs::create_dir_all) {
-                    Err(format!("無法建立資料夾: {e}"))
-                } else {
-                    match mode {
-                        Mode::Encrypt => crypto::encrypt(&src, &dst, &pw, &progress),
-                        Mode::Decrypt => crypto::decrypt(&src, &dst, &pw, &progress),
-                    }
-                    .map(|_| dst)
-                };
-                let _ = tx.send(Msg::One(item.rel.unwrap_or(src), r));
+                let label = item.rel.clone().unwrap_or_else(|| item.path.clone());
+                let r = process_one(mode, &item, &out_dir, &pw, &progress, delete_src, overwrite);
+                let _ = tx.send(Msg::One(label, r));
             }
             let _ = tx.send(Msg::Finished);
         });
     }
+}
+
+/// 處理單一檔案。回傳 (輸出路徑, 附註)。
+fn process_one(
+    mode: Mode,
+    item: &Item,
+    out_dir: &Option<PathBuf>,
+    pw: &str,
+    progress: &AtomicU64,
+    delete_src: bool,
+    overwrite: bool,
+) -> Result<(PathBuf, String), String> {
+    let src = &item.path;
+    let dst = output_path(mode, item, out_dir);
+    if &dst == src {
+        return Err("輸出檔不能與來源檔相同".into());
+    }
+    if dst.exists() && !(mode == Mode::Decrypt && overwrite) {
+        return Err("輸出檔已存在，已略過".into());
+    }
+    if let Some(Err(e)) = dst.parent().map(std::fs::create_dir_all) {
+        return Err(format!("無法建立資料夾: {e}"));
+    }
+    // 先寫到暫存檔，成功才取代目標；失敗時不會弄壞原本已存在的檔案
+    let mut tmp_name = dst.clone().into_os_string();
+    tmp_name.push(".partial");
+    let tmp = PathBuf::from(tmp_name);
+    match mode {
+        Mode::Encrypt => crypto::encrypt(src, &tmp, pw, progress),
+        Mode::Decrypt => crypto::decrypt(src, &tmp, pw, progress),
+    }?;
+    std::fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("無法寫入輸出檔: {e}")
+    })?;
+    let mut note = String::new();
+    if delete_src && mode == Mode::Encrypt {
+        // 只有輸出檔確實存在且不是空的才刪除原檔
+        if std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false) {
+            note = match std::fs::remove_file(src) {
+                Ok(_) => "（已刪除原檔）".into(),
+                Err(e) => format!("（原檔刪除失敗: {e}）"),
+            };
+        }
+    }
+    Ok((dst, note))
 }
 
 impl App {
@@ -348,6 +453,33 @@ impl App {
 
         ui.add_space(12.0);
         ui.separator();
+        ui.strong("檔案處理");
+        let mut changed = false;
+        changed |= ui.checkbox(&mut self.settings.delete_original, "加密後刪除原始檔案").changed();
+        ui.add_enabled_ui(self.settings.delete_original, |ui| {
+            ui.indent("del", |ui| {
+                changed |= ui.checkbox(&mut self.settings.delete_no_ask, "直接刪除，不再詢問").changed();
+            });
+        });
+        if self.settings.delete_original && self.settings.delete_no_ask {
+            ui.colored_label(egui::Color32::LIGHT_RED, "⚠ 原檔會被永久刪除（不進資源回收筒），忘記密碼就無法復原");
+        }
+        changed |= ui.checkbox(&mut self.settings.overwrite_output, "解密時覆蓋已存在的檔案").changed();
+        ui.add_enabled_ui(self.settings.overwrite_output, |ui| {
+            ui.indent("ovw", |ui| {
+                changed |= ui.checkbox(&mut self.settings.overwrite_no_ask, "直接覆蓋，不再詢問").changed();
+            });
+        });
+        if self.settings.overwrite_output && self.settings.overwrite_no_ask {
+            ui.colored_label(egui::Color32::LIGHT_RED, "⚠ 已存在的同名檔案會被直接取代");
+        }
+        ui.weak("預設全部關閉。勾選後仍會先詢問，除非再勾「不再詢問」。");
+        if changed {
+            save_settings(&self.settings);
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.strong("版本與更新");
         ui.label(format!("目前版本：{VERSION}"));
         ui.horizontal(|ui| {
@@ -398,7 +530,7 @@ impl eframe::App for App {
                             src.file_name().unwrap_or_default().to_string_lossy().to_string()
                         };
                         match r {
-                            Ok(_) => self.log.push((false, format!("✔ {name}"))),
+                            Ok((_, note)) => self.log.push((false, format!("✔ {name}{note}"))),
                             Err(e) => self.log.push((true, format!("✘ {name}：{e}"))),
                         }
                     }
@@ -644,5 +776,66 @@ mod tests2 {
         assert_eq!(e.get_password().unwrap(), "abc");
         e.delete_credential().unwrap();
         assert!(e.get_password().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests3 {
+    use super::*;
+
+    fn setup(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cert_proc_{name}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn item(p: &Path) -> Item {
+        Item { path: p.to_path_buf(), rel: None }
+    }
+
+    #[test]
+    fn delete_original_only_when_enabled() {
+        let d = setup("del");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "secret").unwrap();
+        let p = AtomicU64::new(0);
+        process_one(Mode::Encrypt, &item(&f), &None, "pw", &p, false, false).unwrap();
+        assert!(f.exists(), "未啟用時不可刪除原檔");
+        std::fs::remove_file(d.join("a.txt.cert")).unwrap();
+        let (_, note) = process_one(Mode::Encrypt, &item(&f), &None, "pw", &p, true, false).unwrap();
+        assert!(!f.exists() && d.join("a.txt.cert").exists());
+        assert!(note.contains("已刪除"));
+    }
+
+    #[test]
+    fn failed_encrypt_keeps_original() {
+        let d = setup("failenc");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::write(d.join("a.txt.cert"), "old").unwrap(); // 目標已存在 → 略過
+        let p = AtomicU64::new(0);
+        assert!(process_one(Mode::Encrypt, &item(&f), &None, "pw", &p, true, false).is_err());
+        assert!(f.exists(), "失敗時不可刪除原檔");
+    }
+
+    #[test]
+    fn overwrite_and_wrong_password_safety() {
+        let d = setup("ovw");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "new content").unwrap();
+        let p = AtomicU64::new(0);
+        process_one(Mode::Encrypt, &item(&f), &None, "pw", &p, false, false).unwrap();
+        let enc = d.join("a.txt.cert");
+        std::fs::write(&f, "existing file").unwrap();
+        // 未啟用覆蓋：略過，內容不變
+        assert!(process_one(Mode::Decrypt, &item(&enc), &None, "pw", &p, false, false).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "existing file");
+        // 啟用覆蓋但密碼錯：失敗，原本的檔案必須完好、不留暫存檔
+        assert!(process_one(Mode::Decrypt, &item(&enc), &None, "bad", &p, false, true).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "existing file");
+        assert!(!d.join("a.txt.partial").exists());
+        // 啟用覆蓋且密碼對：被取代
+        process_one(Mode::Decrypt, &item(&enc), &None, "pw", &p, false, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new content");
     }
 }
