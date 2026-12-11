@@ -170,6 +170,12 @@ fn output_path(mode: Mode, item: &Item, out_dir: &Option<PathBuf>) -> PathBuf {
         Some(d) => d.join(&top),
         None => {
             let suffix = if mode == Mode::Encrypt { "_encrypted" } else { "_decrypted" };
+            // 解密時去掉上一輪加密留下的 _encrypted，避免變成 xxx_encrypted_decrypted
+            let top = if mode == Mode::Decrypt {
+                top.strip_suffix("_encrypted").filter(|t| !t.is_empty()).unwrap_or(&top).to_string()
+            } else {
+                top.clone()
+            };
             // 來源資料夾的上層 = 檔案路徑往上退 rel 的層數
             let mut root = src.clone();
             for _ in 0..rel.components().count() {
@@ -437,10 +443,14 @@ impl eframe::App for App {
                 return;
             }
             ui.add_enabled_ui(!busy, |ui| {
+                let prev_mode = self.mode;
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.mode, Mode::Encrypt, "加密");
                     ui.selectable_value(&mut self.mode, Mode::Decrypt, "解密");
                 });
+                if self.mode != prev_mode {
+                    self.log.clear(); // 切換模式時清掉上一輪的結果
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("加入檔案…").clicked() {
@@ -603,6 +613,14 @@ mod tests {
         assert_eq!(output_path(Mode::Encrypt, b, &None), base.join("proj_encrypted/sub/b.txt.cert"));
         let out = Some(PathBuf::from("/o"));
         assert_eq!(output_path(Mode::Encrypt, b, &out), PathBuf::from("/o/proj/sub/b.txt.cert"));
+        // 解密：proj_encrypted -> proj_decrypted（不是 proj_encrypted_decrypted）
+        let enc = Item {
+            path: base.join("proj_encrypted/sub/b.txt.cert"),
+            rel: Some(PathBuf::from("proj_encrypted/sub/b.txt.cert")),
+        };
+        assert_eq!(output_path(Mode::Decrypt, &enc, &None), base.join("proj_decrypted/sub/b.txt"));
+        let plain = Item { path: base.join("data/a.txt.cert"), rel: Some(PathBuf::from("data/a.txt.cert")) };
+        assert_eq!(output_path(Mode::Decrypt, &plain, &None), base.join("data_decrypted/a.txt"));
         let a = app_files.iter().find(|i| i.path.ends_with("a.txt")).unwrap();
         assert_eq!(output_path(Mode::Encrypt, a, &None), base.join("proj_encrypted/a.txt.cert"));
     }
