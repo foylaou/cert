@@ -1,0 +1,65 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: mac
+            bin: cert
+          - os: windows-latest
+            name: windows
+            bin: cert.exe
+    runs-on: ${{ matrix.os }}
+    env:
+      # 選用：到 Settings → Secrets and variables → Actions → Variables 設定 CERT_UPDATE_URL
+      CERT_UPDATE_URL: ${{ vars.CERT_UPDATE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 應用憑證來自 Secret，不會進到 git。沒有它就不能編譯，避免產出一把隨機憑證的版本。
+      - name: Write credentials.keys from secret
+        shell: bash
+        env:
+          CERT_CREDENTIALS: ${{ secrets.CERT_CREDENTIALS }}
+        run: |
+          if [ -z "$CERT_CREDENTIALS" ]; then
+            echo "::error::缺少 Secret CERT_CREDENTIALS（fork 的 PR 拿不到 Secret 屬正常）"
+            exit 1
+          fi
+          printf '%s\n' "$CERT_CREDENTIALS" > credentials.keys
+
+      # 鑰匙圈測試需要桌面登入環境，CI 上略過
+      - name: Test
+        run: cargo test --release -- --skip keychain
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp "target/release/${{ matrix.bin }}" dist/
+          cp -r integration dist/
+          # 確保憑證檔不會被打包
+          rm -f dist/credentials.keys
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cert-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
