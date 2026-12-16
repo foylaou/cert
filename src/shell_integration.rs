@@ -125,6 +125,38 @@ mod imp {
         Ok("已移除".into())
     }
 
+    /// 右鍵選單是否已在「系統設定 → Finder 延伸功能」中啟用（讀取 pbs 的設定；讀不到回傳 None）
+    pub fn enabled() -> Option<bool> {
+        let out = std::process::Command::new("defaults").args(["read", "pbs", "NSServicesStatus"]).output().ok()?;
+        if !out.status.success() {
+            return Some(false);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // defaults 會把非 ASCII 字元輸出成 \Uxxxx
+        let key: String = TITLE
+            .chars()
+            .map(|c| if c.is_ascii() { c.to_string() } else { format!("\\U{:04x}", c as u32) })
+            .collect();
+        let mut found = false;
+        let mut in_block = false;
+        for line in text.lines() {
+            if line.contains(&key) && line.contains("runWorkflowAsService") {
+                found = true;
+                in_block = true;
+                continue;
+            }
+            if in_block && line.contains("ContextMenu") {
+                return Some(line.contains("= 1"));
+            }
+            if in_block && line.starts_with("    \"") {
+                in_block = false;
+            }
+        }
+        // 完全沒有紀錄 = 使用者還沒在系統設定開啟過
+        let _ = found;
+        Some(false)
+    }
+
     pub fn state() -> State {
         let Ok(d) = dir() else { return State::Unsupported };
         let Ok(exe) = exe() else { return State::Unsupported };
@@ -233,6 +265,10 @@ mod imp {
     }
 
     pub fn open_system_settings() {}
+
+    pub fn enabled() -> Option<bool> {
+        Some(true)
+    }
 }
 
 // ───────────────────────────── 其他 ──────────────────────────────
@@ -249,6 +285,9 @@ mod imp {
         State::Unsupported
     }
     pub fn open_system_settings() {}
+    pub fn enabled() -> Option<bool> {
+        None
+    }
 }
 
-pub use imp::{install, open_system_settings, state, uninstall};
+pub use imp::{enabled, install, open_system_settings, state, uninstall};
