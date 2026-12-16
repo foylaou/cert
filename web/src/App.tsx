@@ -42,8 +42,10 @@ export function App() {
   const creds = useMemo(() => parseCredentials(credText), [credText])
   const nCreds = credentialCount(creds)
   const ids = [...creds.byId.keys()].sort((a, b) => a - b)
-  // 網址加上 ?memory 可強制使用記憶體下載模式（測試或瀏覽器不支援選資料夾時）
-  const direct = canPickDirectory() && !new URLSearchParams(location.search).has('memory')
+  // 瀏覽器不支援選資料夾，或使用者勾選「改用瀏覽器下載」，或網址帶 ?memory 時，走記憶體下載
+  const canPick = canPickDirectory()
+  const [forceDownload, setForceDownload] = useState(() => new URLSearchParams(location.search).has('memory'))
+  const direct = canPick && !forceDownload
   const ready = nCreds > 0 && password.length > 0 && rows.some((r) => r.status.kind === 'wait' || r.status.kind === 'err')
 
   const addFiles = (files: FileList | File[]) => {
@@ -58,8 +60,12 @@ export function App() {
     let sinks: SinkFactory
     try {
       sinks = direct ? directorySinkFactory(await pickDirectory()) : memorySinkFactory()
-    } catch {
-      return // 使用者取消選資料夾
+    } catch (e) {
+      // 使用者取消（AbortError）不用提示；其他錯誤要讓使用者知道
+      if (!(e instanceof DOMException && e.name === 'AbortError')) {
+        setNotice(`無法使用這個資料夾：${e instanceof Error ? e.message : String(e)}。請改選其他資料夾，或勾選「改用瀏覽器下載」。`)
+      }
+      return
     }
     setBusy(true)
     try {
@@ -173,10 +179,16 @@ export function App() {
           />
           <label><input type="checkbox" checked={showPw} onChange={(e) => setShowPw(e.target.checked)} /> 顯示密碼</label>
         </div>
+        {canPick && (
+          <label className="opt">
+            <input type="checkbox" checked={forceDownload} onChange={(e) => setForceDownload(e.target.checked)} disabled={busy} />{' '}
+            不選資料夾，改用瀏覽器下載（適合少量小檔案）
+          </label>
+        )}
         <p className="muted">
           {direct
-            ? '按下「開始解密」後，請選一個輸出資料夾；同名檔案不會被覆蓋，會自動改名。'
-            : '此瀏覽器會把解密結果存在記憶體再下載，大檔案請改用 Chrome 或 Edge。'}
+            ? '按下「開始解密」後，請選一個輸出資料夾；同名檔案不會被覆蓋，會自動改名。Chrome 不允許直接選「下載」「文件」「桌面」本身，請先建立一個新資料夾（例如「解密結果」）再選它。'
+            : '解密結果會存在記憶體，再由瀏覽器下載；大檔案請改用 Chrome 或 Edge 的資料夾模式。'}
         </p>
         <button className="btn primary" disabled={!ready || busy} onClick={start}>{busy ? '解密中…' : '開始解密'}</button>
         {notice && <p className="bad">{notice}</p>}
