@@ -1,0 +1,22 @@
+[package]
+name = "cert-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "CERT2 解密（瀏覽器用 WebAssembly）。只做解密，不含任何應用憑證。"
+
+# 獨立於桌面版的 workspace，各自有自己的 Cargo.lock 與 target
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 版本需與桌面版一致，格式才會相同
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "stream"] }
+wasm-bindgen = "0.2"
+zeroize = "1.9.2"
+
+[profile.release]
+opt-level = "s"
+lto = true

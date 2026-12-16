@@ -44,13 +44,25 @@ pub fn encrypt(src: &Path, dst: &Path, password: &str, progress: &AtomicU64) -> 
 }
 
 fn encrypt_inner(src: &Path, dst: &Path, password: &str, progress: &AtomicU64) -> Result<(), String> {
+    let (cred_id, cred) = crate::creds::current();
+    encrypt_with(src, dst, password, progress, cred_id, &cred)
+}
+
+/// 指定憑證加密（正式流程用內嵌的現行憑證；測試可帶入測試用憑證）
+fn encrypt_with(
+    src: &Path,
+    dst: &Path,
+    password: &str,
+    progress: &AtomicU64,
+    cred_id: u8,
+    cred: &[u8; 32],
+) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 19];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let (cred_id, cred) = crate::creds::current();
-    let key = derive_key(password, &salt, &cred)?;
+    let key = derive_key(password, &salt, cred)?;
     let cipher = XChaCha20Poly1305::new(key.as_slice().into());
     let mut enc = EncryptorBE32::from_aead(cipher, nonce.as_slice().into());
 
@@ -142,6 +154,23 @@ mod tests {
             assert_eq!(std::fs::read(&c).unwrap(), data);
             assert!(decrypt(&b, &d.join("x"), "bad", &p).is_err());
             assert!(!d.join("x").exists());
+        }
+    }
+
+    /// 產生網頁版（WASM）交叉驗證用的黃金測試檔。只在需要重新產生時手動執行：
+    /// cargo test --release make_web_golden -- --ignored
+    #[test]
+    #[ignore]
+    fn make_web_golden() {
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/wasm/tests/fixtures");
+        std::fs::create_dir_all(&out).unwrap();
+        let cred = [0x42u8; 32]; // 測試專用憑證，編號 9；不是正式憑證
+        let tmp = std::env::temp_dir().join("cert_golden_plain");
+        for size in [0usize, 1, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK * 3, CHUNK * 3 + 7] {
+            let data: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(131) % 251) as u8).collect();
+            std::fs::write(&tmp, &data).unwrap();
+            let dst = out.join(format!("golden_{size}.cert"));
+            encrypt_with(&tmp, &dst, "golden-password", &AtomicU64::new(0), 9, &cred).unwrap();
         }
     }
 }

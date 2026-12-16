@@ -1687,7 +1687,6 @@ mod tests {
         walk(&d, d.parent().unwrap(), &mut app_files);
         assert_eq!(app_files.len(), 2);
         let b = app_files.iter().find(|i| i.path.ends_with("sub/b.txt")).unwrap();
-        let base = d.parent().unwrap();
         // 預設：就地輸出在來源檔旁邊
         assert_eq!(output_path(Mode::Encrypt, b, &None), d.join("sub/b.txt.cert"));
         let a = app_files.iter().find(|i| i.path.ends_with("a.txt")).unwrap();
